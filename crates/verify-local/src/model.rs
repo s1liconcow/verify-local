@@ -371,7 +371,9 @@ impl Trace {
             if let Some(report) = &trace.monitoring {
                 let checks = runner.observe(&response)?;
                 if report.checks[i] != checks {
-                    return Err(Error::harness("monitor evidence disagrees with observations"));
+                    return Err(Error::harness(
+                        "monitor evidence disagrees with observations",
+                    ));
                 }
                 response.checks.extend(checks);
             }

@@ -53,6 +53,9 @@ def main():
     baseline = invoke('sqlite-baseline', ['run', fixed, *bounds, '--out', out / 'baseline',
                       '--corpus-from', first['artifacts']['frontier']], 'NO_FAILURE_WITHIN_BOUNDS')
     assert baseline['replays'] == 8 and baseline['guidance']['branches_replayed'] > 0
+    properties = json.loads(Path(baseline['campaign']).read_text())['properties']
+    for prop in ('ledger.ack', 'ledger.audit'):
+        assert properties[prop] == {'evaluations': 8, 'failures': 0}
     bug = invoke('sqlite-mutant', ['run', mutant, *bounds, '--out', out / 'mutant'], 'FOUND', 1)
     assert bug['failure']['property'] == 'ledger.once'
     failure = bug['artifacts']['failure']

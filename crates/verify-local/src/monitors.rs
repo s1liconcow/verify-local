@@ -417,7 +417,10 @@ mod tests {
         let mut last = event(1, "tick", json!(0));
         last.terminal = true;
         let checks = runner.observe(&last).unwrap();
-        assert_eq!(checks[0].signature.as_deref(), Some("unanswered_at_terminal"));
+        assert_eq!(
+            checks[0].signature.as_deref(),
+            Some("unanswered_at_terminal")
+        );
         assert_eq!(checks[0].details.as_ref().unwrap()["trigger"], 1);
     }
 

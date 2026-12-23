@@ -16,7 +16,9 @@
   "required_properties": [
     "ledger.recovery",
     "ledger.receipt",
-    "ledger.once"
+    "ledger.once",
+    "ledger.ack",
+    "ledger.audit"
   ],
   "required_witnesses": [
     "disconnect_before_commit",
@@ -34,5 +36,28 @@
       "SQLite build, filesystem and storage hardware",
       "machine power loss and kernel crashes"
     ]
+  },
+  "monitors": {
+    "event": "/phase",
+    "rules": {
+      "ledger.ack": {
+        "kind": "response",
+        "when": "before_commit",
+        "then": "acknowledged",
+        "by": [
+          "/operation/id"
+        ],
+        "within_steps": 6
+      },
+      "ledger.audit": {
+        "kind": "response",
+        "when": "acknowledged",
+        "then": "done",
+        "by": [
+          "/operation/id"
+        ],
+        "within_steps": 1
+      }
+    }
   }
 }
