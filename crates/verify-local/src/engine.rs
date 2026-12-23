@@ -898,6 +898,8 @@ pub fn report(path: &Path, events: bool, from: usize, limit: usize) -> Result<Va
                 json!({"operation":"artifact_inspection","actions":trace.actions.len(),"failure":compact_failure(&trace.failure),
                 "reproducible":trace.reproducible,"stop":trace.stop,"reduction":trace.reduction,
                 "pending_monitors":trace.pending_count(),
+                "open":trace.monitoring.as_ref().map(|r|r.pending.iter().take(8)
+                    .map(|(id,step)|json!({"id":id,"trigger":step})).collect::<Vec<_>>()),
                 "monitor_failure":trace.monitoring.as_ref().and_then(|r|r.checks.last()).and_then(|checks|checks.iter().find(|c| !c.ok)),
                 "events":{"from":from,"limit":limit,"total":trace.responses.len(),"items":page},
                 "hint":"use report --events --from N --limit 8 for bounded event summaries; raw observations remain in artifact"}),

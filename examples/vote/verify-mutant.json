@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "name": "vote-volatile",
+  "adapter": [
+    "python3",
+    "adapter.py",
+    "--forget-vote"
+  ],
+  "identity_files": [
+    "adapter.py",
+    "voter.py"
+  ],
+  "contract_files": [
+    "adapter.py"
+  ],
+  "required_properties": [
+    "vote.per_term",
+    "vote.recovery"
+  ],
+  "required_witnesses": [
+    "rival_after_restart"
+  ],
+  "require_terminal": true,
+  "monitors": {
+    "event": "/event",
+    "rules": {
+      "vote.per_term": {
+        "kind": "consistent",
+        "event": "ballot",
+        "by": [
+          "/node",
+          "/term"
+        ],
+        "value": "/voted_for"
+      },
+      "vote.recovery": {
+        "kind": "response",
+        "when": "restart",
+        "then": "ballot",
+        "by": [
+          "/node",
+          "/term"
+        ],
+        "within_steps": 1
+      }
+    }
+  },
+  "boundary": {
+    "controlled": [
+      "one voter and two competing candidates per seeded term",
+      "one optional retransmission and one optional crash with immediate recovery",
+      "modeled stable vote record"
+    ],
+    "uncontrolled": [
+      "network transport, disk hardware and OS scheduling",
+      "other consensus protocol behavior"
+    ]
+  }
+}

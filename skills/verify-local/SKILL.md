@@ -26,6 +26,8 @@ Use one JSON request and response per line on stdin/stdout. Reset fresh modeled 
 
 Place the manifest above every declared identity file. Include executable argv, behavior-affecting source/fixture/lock files, nonempty `required_properties`, required witnesses, and explicit boundaries. Include unchanged oracle files in both `identity_files` and `contract_files` to support regression.
 
+For properties spanning events, use the [finite-trace monitors](references/rust-toolbox.md#finite-trace-monitors) in controller 0.3.0 or later. Emit a named event on every observation. Correlate requests and replies by stable operation ID, put critical monitor IDs in `required_properties`, and pin the observation mapping. An unresolved obligation at the step bound makes the run inconclusive. Inspect `pending-trace.json` and fork it to exercise the next decision. Use an adapter clock for elapsed-time deadlines.
+
 ## Verify a production async service
 
 1. Schedule invocation, runnable future polls, I/O delivery, cancellation, and virtual time as explicit choices. Use `verify-async::scheduler::Scheduler` for Rust futures with Tokio timers. Route background tasks and entropy through controllable boundaries where needed. Keep real-time and provider assumptions in the manifest.

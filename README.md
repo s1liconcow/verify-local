@@ -15,13 +15,32 @@ cargo build --release --workspace --locked
 python3 scripts/demo.py --skip-build
 ```
 
-The demonstration runs 100 executions of 80 actions in each language and checks a separate HTTP/SQLite service through crash, restart, retry, and audit. Each completed execution is replayed in a fresh process. Evidence stays in a new ignored `.verify/demo-*` directory.
+The demonstration runs 100 executions of 80 actions in each language, checks a voter through a crash and a competing request, and drives a separate HTTP/SQLite service through crash, restart, retry, and audit. Each completed execution is replayed in a fresh process. Evidence stays in a new ignored `.verify/demo-*` directory.
 
 To install just the controller:
 
 ```bash
 cargo install --path crates/verify-local --locked
 ```
+
+## Catch a double vote across a restart
+
+The [voting example](examples/vote) models one voter in one term. The adapter reports a ballot after each request and leaves its checks empty. A manifest rule asks the controller to remember the first choice for each voter and term. Repeating the same vote is legal. Changing it after a crash produces a replayable failure.
+
+```bash
+target/release/verify-local run examples/vote/verify-mutant.json \
+  --guided --out .verify/votes --runs 8 --steps 4 --seed 1
+target/release/verify-local shrink examples/vote/verify-mutant.json \
+  .verify/votes/failure-0001.json --out .verify/votes/minimal.json
+target/release/verify-local report .verify/votes/minimal.json --events
+target/release/verify-local regression examples/vote/verify.json .verify/votes/minimal.json
+```
+
+The first two commands should exit 1. The reduced history has three actions. The voter grants a vote, loses its volatile state on restart, then grants a vote to the rival. The persistent voter passes the same scenario.
+
+[Finite-trace monitors](docs/verification.md#finite-trace-monitors) work with any JSONL adapter that reports named events in its observations. Use them for forbidden events, progress, uniqueness, consistent values and keyed request/response deadlines. A step limit reached with work still pending gives `INCONCLUSIVE`. A missed deadline or an unanswered request at a declared terminal event can produce `FOUND` after replay.
+
+This design draws on [Laurent P. René de Cotret's account of testing Raft](https://laurentrdc.xyz/posts/antithesis-at-home.html). The voting example models persistence in memory. The ledger below exercises real process death and recovery.
 
 ## Try a real process crash
 
@@ -52,7 +71,8 @@ These features follow the guided exploration and replay workflow described by An
 | `crates/verify-protocol` | Typed JSONL v1 messages, strict JSON parsing, canonicalization and protocol validation |
 | `crates/verify-async` | Explicit future polling and virtual Tokio time, plus bounded linearizability search |
 | `examples/python`, `examples/javascript` | Equivalent standard-library adapters demonstrating language-neutral operation |
-| `examples/sqlite-http` | HTTP ledger, process fault controls, independent client oracle, and a seeded defect |
+| `examples/vote` | Modeled crash and competing ballots with controller-side observation checks |
+| `examples/sqlite-http` | HTTP ledger, process fault controls, independent client oracle, and acknowledgement and audit deadlines |
 | `skills/verify-local` | Compact agent instructions and on-demand protocol reference |
 
 The Python and JavaScript counter examples each model a durable idempotent counter with a checkpoint, lost reply, process restart, and retry. They check one committed effect per operation, agreement with a commit history, and durability of acknowledged operations. Durability is modeled in memory. These examples establish protocol interoperability and bounded behavior within that model.

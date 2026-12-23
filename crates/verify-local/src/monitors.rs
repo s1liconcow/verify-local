@@ -256,7 +256,10 @@ impl State {
                     if matches!(rule, Rule::AtMostOnce { .. }) {
                         check = fail("duplicate_event");
                     } else if value != *previous {
-                        check = fail("conflicting_value");
+                        let conflict = json!({
+                            "first":first, "key":k, "expected":previous, "actual":value
+                        });
+                        return Ok(Some(fail("conflicting_value").details(conflict)));
                     }
                     *first
                 } else {
@@ -407,6 +410,50 @@ mod tests {
     }
 
     #[test]
+    fn streaming_responses_agree_with_a_history_scan_for_all_five_event_schedules() {
+        // Two IDs, sends and acknowledgements, and an unrelated event.
+        let (send, ack) = ("send", "ack");
+        let alphabet = [(send, 0), (send, 1), (ack, 0), (ack, 1), ("idle", 0)];
+        for deadline in [None, Some(2usize)] {
+            let rules = spec(json!({
+                "reply":{"kind":"response","when":"send","then":"ack","by":["/id"],
+                         "within_steps":deadline}
+            }));
+            for mut code in 0..alphabet.len().pow(5) {
+                let mut history = Vec::new();
+                let mut runner = Runner::new(Some(&rules));
+                for step in 0..5 {
+                    let (name, id) = alphabet[code % alphabet.len()];
+                    code /= alphabet.len();
+                    history.push((name, id));
+                    let mut r = event(step as u64, name, json!(id));
+                    r.terminal = step == 4;
+                    let checks = runner.observe(&r).unwrap();
+
+                    // Independent definition: each send needs a matching ack
+                    // somewhere in its strict suffix, up to the current event.
+                    let open = (0..=step).find(|&i| {
+                        let (kind, key) = history[i];
+                        kind == "send" && !history[i + 1..].contains(&("ack", key))
+                    });
+                    let oldest = runner.pending().get("reply").copied();
+                    assert_eq!(oldest, open, "{history:?}");
+                    let due = match (open, deadline) {
+                        (Some(i), Some(n)) => r.terminal || step - i >= n,
+                        (Some(_), None) => r.terminal,
+                        (None, _) => false,
+                    };
+                    let failed = checks.iter().any(|c| !c.ok);
+                    assert_eq!(failed, due, "{history:?} with deadline {deadline:?}");
+                    if failed {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_event_cannot_answer_its_own_trigger() {
         let rules = spec(json!({
             "tick":{"kind":"response","when":"tick","then":"tick"}
@@ -464,7 +511,10 @@ mod tests {
         assert!(ballot(3, "y", 1, "b").ok);
         let bad = ballot(4, "x", 1, "b");
         assert_eq!(bad.signature.as_deref(), Some("conflicting_value"));
-        assert_eq!(bad.details.unwrap()["first"], 0);
+        let details = bad.details.unwrap();
+        assert_eq!(details["first"], 0);
+        assert_eq!(details["expected"], "a");
+        assert_eq!(details["actual"], "b");
     }
 
     #[test]

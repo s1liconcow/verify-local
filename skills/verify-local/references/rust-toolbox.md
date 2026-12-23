@@ -33,6 +33,7 @@ Commands return one compact JSON object. Normal output contains the verdict, cou
 | --- | --- |
 | `campaign.json` | Bounds, identity, property counts, witnesses, each run's seed/count/stop reason, evidence references |
 | `sample-trace.json` | First completed clean trace |
+| `pending-trace.json` | Replayed prefix that ended with unresolved monitor obligations |
 | `failure-NNNN.json` | First exactly replayed counterexample for a distinct finding |
 | `frontier.json` | Guided campaign’s pending decisions, visited pairs, and execution identity digest |
 | `unconfirmed-failure.json` | Observed failure whose replay could not finish |
@@ -79,6 +80,7 @@ Keep the manifest in a directory containing all its declared files. Paths in ide
 - `required_properties`: property IDs that must be evaluated at least once across a clean campaign.
 - `required_witnesses`: reachable scenario IDs needed to support the campaign conclusion.
 - `require_terminal`: optional boolean, default `false`. When true, each clean run must reach `terminal: true` within its action budget. A cut-off run is inconclusive even if another run satisfied every required property and witness. This rule also applies to replay and regression and is pinned in the property contract.
+- Optional [`monitors`](#finite-trace-monitors) define rules over the observation stream. The controller includes them in the contract digest.
 - `boundary`: explicit `controlled` and `uncontrolled` lists.
 
 The identity includes source hashes, exact manifest bytes, adapter binary, runner binary, argv, selected environment, OS/architecture/kernel, and the pinned contract. Exact replay rejects identity changes. Cross-version regression permits changed application code while requiring the same declared contract, witnesses, boundary, and per-event evaluation opportunities; it replays the candidate twice. The runner cannot establish the semantic independence of an oracle or prevent a dishonest adapter from lying.
@@ -105,6 +107,52 @@ Action kinds are `workload`, `fault`, `schedule`, and `time`. The controller sen
 Check eligibility is explicit: omit a check while its predicate is inapplicable. Emit `{id, ok, signature?, details?}` when it is meaningful. Keep stable IDs and signatures. Prefer compact observations and failure-only details. A missing required property or witness makes a clean campaign inconclusive. A nonterminal state with no enabled actions is also inconclusive, including at the last permitted step. Temporal recovery deadlines belong in the adapter's virtual-time model.
 
 The default request timeout is 2 seconds, response-line cap 256 KiB, and combined per-process stdout/stderr budget 4 MiB. JSON depth and collection limits prevent accepted responses from exceeding evidence-envelope parser constraints. Options can tighten these limits. Artifact and global novelty/evidence cardinality limits are fixed in this version.
+
+## Finite-trace monitors
+
+Since controller 0.3.0, a manifest can put temporal rules in the controller and leave the adapter responsible for observations. Here is a minimal example of a manifest fragment for a system that accepts operations and emits replies.
+
+```json
+{
+  "required_properties": ["client.reply", "client.one_commit"],
+  "monitors": {
+    "event": "/event",
+    "rules": {
+      "client.reply": {
+        "kind": "response", "when": "send", "then": "ack",
+        "by": ["/operation/id"], "within_steps": 6
+      },
+      "client.one_commit": {
+        "kind": "at_most_once", "event": "commit", "by": ["/operation/id"]
+      }
+    }
+  }
+}
+```
+
+For this example, a send observation is `{"event":"send","operation":{"id":"A"}}`. Emit the event for the current transition, including a name like `"start"` on reset and `"idle"` on unrelated steps. A repeated snapshot of a commit would count as another commit. Choose observation points that distinguish a retransmission, a durable effect and a reply.
+
+All rules consume the same ordered stream starting at reset (event 0). They start fresh for each execution, including replay, fork, reduction and regression. The `event` pointer is relative to `observation` and must select a nonempty string on every response. Rule IDs double as property IDs. A collision with any adapter check is a harness error. Add IDs to `required_properties` to demand actual evaluation during a clean campaign.
+
+| Rule | Check and evaluation point |
+| --- | --- |
+| `{"kind":"never","event":"lost"}` | Checks every observation and fails on `lost`. |
+| `{"kind":"eventually","event":"ready"}` | Checks once on the first `ready` or fails at a terminal event if still waiting. |
+| `{"kind":"at_most_once","event":"commit","by":["/id"]}` | Checks each commit. A second occurrence for the same key fails. |
+| `{"kind":"consistent","event":"ballot","by":["/node","/term"],"value":"/voted_for"}` | Checks each ballot against the first value for its key. Equal repeats are legal. |
+| `{"kind":"response","when":"send","then":"ack","by":["/id"],"within_steps":6}` | A send at event N needs a matching ack at N+1 through N+6 inclusive. Omit the deadline to wait until termination. A check is recorded on resolution or failure. |
+
+For keyed rules, omit `by` to use one global key. The pointers in `by` and `value` select strings up to 256 bytes, integers or booleans on matching observations. A missing field, null, object, array or floating-point value is a harness error. A numeric ID and its string representation are distinct. The reply and trigger use the same key paths. A reply resolves all earlier triggers for its key. Repeating a trigger while waiting preserves the earliest deadline. Include an attempt ID in the key if each attempt needs its own reply. A reply before a trigger cannot satisfy it. Unobserved triggers contribute zero evaluations.
+
+An explicit terminal observation closes the history. An unresolved obligation then fails, as does reaching an explicit deadline without a response. An open obligation at a step limit or dead end leaves the run `INCONCLUSIVE`, even if an earlier check for that property passed or `require_terminal` is false. The campaign retains `pending-trace.json` for inspection or a fork. A concrete reproduced violation takes priority over unfinished work in that trace. Step counts measure adapter actions. Use an adapter clock for elapsed-time properties.
+
+The trace keeps original responses intact. Its `monitoring` section holds the rule specification, per-event checks and the oldest pending trigger index for each open rule. Loading the trace re-evaluates the rules against the observations. The event page combines adapter checks and monitor checks. The first failing adapter check takes priority, followed by monitors in property-ID order. `monitor_failure` in the trace report includes the first failed monitor check, with the original event and serialized key for keyed conflicts.
+
+Regression pins the rules in the contract digest and still requires nonempty `contract_files`. Preserve the observation mapping in a pinned file. A repair may answer earlier, but each original request trigger must still occur at its original step with the same key. Consistency comparisons preserve their keyed observation points. A uniqueness repair can remove the duplicate while preserving the first occurrence. Existing per-event adapter checks and witnesses remain required.
+
+Each execution permits 64 rules, up to eight distinct pointers per key, at most 1,024 bytes per JSON-encoded key and 16,384 retained keys across the rules. An exhausted key or evidence budget gives `INCONCLUSIVE`. Exact replay still checks all raw responses and binary identity. Search uses the adapter's state digest, so include history that matters to future choices. Monitor state alone does not make guided exploration exhaustive.
+
+See `examples/vote` for competing ballots and `examples/sqlite-http` for acknowledgement and audit rules over a real service. These are a small set of finite-trace predicates inspired by [testing Raft in Haskell](https://laurentrdc.xyz/posts/antithesis-at-home.html). For the full client-visible history of concurrent operations, keep an independent sequential specification and use the linearizability checker.
 
 ## Trusted process boundary
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the language adapters and a crash/retry scenario against an HTTP/SQLite service."""
+"""Verify the language adapters, voting model and HTTP/SQLite crash recovery."""
 import argparse
 import json
 from pathlib import Path
@@ -43,6 +43,31 @@ def main():
         invoke(f'{language}-doctor', ['doctor', f'examples/{language}/verify.json'], 'READY')
         invoke(language, ['run', f'examples/{language}/verify.json', '--out', out / language,
             '--runs', 100, '--steps', 80, '--seconds', 60, '--seed', 1], 'NO_FAILURE_WITHIN_BOUNDS')
+    # The voting adapter reports only observations. All checks come from the controller.
+    persistent = 'examples/vote/verify.json'
+    volatile = 'examples/vote/verify-mutant.json'
+    vote_bounds = ['--guided', '--runs', 8, '--steps', 4, '--seed', 1]
+    healthy = invoke('vote-baseline', ['run', persistent, *vote_bounds, '--out', out / 'vote'],
+                     'NO_FAILURE_WITHIN_BOUNDS')
+    assert healthy['replays'] == 8
+    conflict = invoke('vote-mutant', ['run', volatile, *vote_bounds, '--out', out / 'volatile'],
+                      'FOUND', 1)
+    assert conflict['failure']['property'] == 'vote.per_term'
+    assert conflict['failure']['signature'] == 'conflicting_value'
+    assert conflict['replays'] == conflict['runs']
+    original = conflict['artifacts']['failure']
+    minimized = out / 'vote-minimal.json'
+    reduction = invoke('vote-shrink', ['shrink', volatile, original, '--out', minimized], 'FOUND', 1)
+    assert reduction['reduction']['actions'] == 3
+    assert reduction['reduction']['minimality'] == 'one-action-deletion-minimal'
+    invoke('vote-replay', ['replay', volatile, minimized], 'FOUND', 1)
+    invoke('vote-regression', ['regression', persistent, minimized], 'NO_FAILURE_WITHIN_BOUNDS')
+    ballots = json.loads(minimized.read_text())['responses']
+    assert all(not r['checks'] for r in ballots)
+    first, second = ballots[1]['observation'], ballots[3]['observation']
+    assert first['granted'] and second['granted'] and first['candidate'] != second['candidate']
+    assert first['term'] == second['term'] and first['node'] == second['node']
+
     fixed = 'examples/sqlite-http/verify.json'
     mutant = 'examples/sqlite-http/verify-mutant.json'
     bounds = ['--runs', 8, '--steps', 12, '--seconds', 60, '--guided']
