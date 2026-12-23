@@ -1,6 +1,7 @@
 use crate::{
     frontier::{Branch, Frontier, Visits},
     model::{self, Evidence, Failure, Identity, Manifest, Trace},
+    monitors,
     transport::Session,
     Error, ForkOptions, Limits, Result, SearchOptions,
 };
@@ -83,10 +84,10 @@ async fn execute(
     let mut session = Session::start(manifest, limits, deadline)?;
     let mut trace = Trace::new(manifest, identity, seed);
     let result = async {
+        let mut runner = monitors::Runner::new(manifest.config.monitors.as_ref());
         let (mut response, raw) = session.request(&Request::reset(seed)).await?;
-        let mut evidence_bytes = canonical_json(&raw)?.len();
-        trace.responses.push(raw);
-        trace.failure = model::failure(&response, 0);
+        let mut evidence_bytes = 0;
+        trace.record(&mut response, raw, &mut runner, &mut evidence_bytes)?;
         let (count, choice_seed, required) = match &decisions {
             Decisions::Tape(actions) => (actions.len(), seed, actions.len()),
             Decisions::Explore {
@@ -135,13 +136,11 @@ async fn execute(
             let (next, raw) = session
                 .request(&Request::step((index + 1) as u64, action))
                 .await?;
-            evidence_bytes = evidence_bytes.saturating_add(canonical_json(&raw)?.len());
-            if evidence_bytes > model::ARTIFACT_LIMIT / 2 {
-                return Err(Error::inconclusive("trace evidence budget exhausted"));
-            }
             response = next;
-            trace.responses.push(raw);
-            trace.failure = model::failure(&response, index + 1);
+            trace.record(&mut response, raw, &mut runner, &mut evidence_bytes)?;
+        }
+        if let Some(report) = &mut trace.monitoring {
+            report.pending = runner.pending();
         }
         trace.stop = if trace.failure.is_some() {
             "property_violation"
@@ -370,12 +369,20 @@ pub async fn run(
                 }
                 continue;
             }
-            if !artifacts.contains_key("sample") {
+            if !artifacts.contains_key("sample") && trace.pending_count() == 0 {
                 model::write_artifact(&out.join("sample-trace.json"), &trace)?;
                 artifacts.insert(
                     "sample".into(),
                     out.join("sample-trace.json").display().to_string(),
                 );
+            }
+            if trace.pending_count() > 0 {
+                let path = out.join("pending-trace.json");
+                model::write_artifact(&path, &trace)?;
+                artifacts.insert("pending".into(), path.display().to_string());
+                return Err(Error::inconclusive(
+                    "trace ended with pending monitor obligations",
+                ));
             }
             if trace.stop == "no_enabled_actions" {
                 return Err(Error::inconclusive(
@@ -447,6 +454,7 @@ pub async fn run(
     let campaign = json!({
         "format":"verify-local-campaign","version":2,"name":manifest.config.name,
         "outcome":outcome,"reason":reason,"identity":identity,"boundary":manifest.config.boundary,
+        "monitors":manifest.config.monitors,
         "findings":findings, "bounds":{"runs":runs,"steps":steps,"seed":seed,"limits":limits,"max_findings":search.max_findings,
                   "require_terminal":manifest.config.require_terminal},
         "runs_completed":records.len(),"actions":evidence.actions,"replays_matched":replayed_count,
@@ -476,6 +484,7 @@ pub fn doctor(manifest: &Manifest) -> Result<Value> {
         "declared_files":identity.files.len(),"contract_files":identity.contract_files.len(),
         "properties":manifest.config.required_properties.len(),"witnesses":manifest.config.required_witnesses.len(),
         "require_terminal":manifest.config.require_terminal,
+        "monitors":manifest.config.monitors.is_some(),
         "transport":if cfg!(unix){"posix_process_group"}else{"unsupported"},
         "isolation":"trusted host process",
         "next":"run a bounded campaign; doctor does not execute or validate adapter determinism"}),
@@ -505,7 +514,8 @@ fn scenario_result(manifest: &Manifest, replay: &Trace) -> Result<Value> {
     let (missing_properties, missing_witnesses) = missing(manifest, &evidence);
     let outcome = if replay.failure.is_some() {
         "FOUND"
-    } else if replay.stop == "no_enabled_actions"
+    } else if replay.pending_count() > 0
+        || replay.stop == "no_enabled_actions"
         || (manifest.config.require_terminal && replay.stop != "terminal")
         || !missing_properties.is_empty()
         || !missing_witnesses.is_empty()
@@ -516,7 +526,8 @@ fn scenario_result(manifest: &Manifest, replay: &Trace) -> Result<Value> {
     };
     Ok(json!({"outcome":outcome,
         "replay_match":true,"actions":replay.actions.len(),"failure":compact_failure(&replay.failure),
-        "stop":replay.stop,"missing_properties":short_list(&missing_properties),
+        "stop":replay.stop,"pending_monitors":replay.pending_count(),
+        "missing_properties":short_list(&missing_properties),
         "missing_witnesses":short_list(&missing_witnesses),
         "scope":"retained scenario only"}))
 }
@@ -730,7 +741,9 @@ pub async fn regression(
             "regression requires nonempty contract_files pinned in both manifests",
         ));
     }
-    if identity.contract != original.identity.contract {
+    if identity.contract != original.identity.contract
+        || original.monitoring.as_ref().map(|r| &r.spec) != manifest.config.monitors.as_ref()
+    {
         return Err(Error::inconclusive(
             "property contract identity changed; cross-version regression refused",
         ));
@@ -784,6 +797,14 @@ pub async fn regression(
     {
         let before: Response = serde_json::from_value(before.clone())?;
         let after: Response = serde_json::from_value(after.clone())?;
+        if let Some(report) = &original.monitoring {
+            for id in report.missing_at(event, &before, &after)? {
+                missing_evaluation_count += 1;
+                if missing_evaluations.len() < 12 {
+                    missing_evaluations.push(json!({"event":event,"property":id}));
+                }
+            }
+        }
         for check in before.checks {
             if !after
                 .checks
@@ -802,6 +823,8 @@ pub async fn regression(
     } else if !missing_properties.is_empty()
         || !missing_witnesses.is_empty()
         || missing_evaluation_count > 0
+        || candidate.pending_count() > 0
+        || candidate.stop == "no_enabled_actions"
         || (manifest.config.require_terminal && candidate.stop != "terminal")
         || !after.properties.contains_key(&target.property)
     {
@@ -817,6 +840,7 @@ pub async fn regression(
     }
     Ok(
         json!({"outcome":outcome,"operation":"cross_version_regression","exact_original_replay":false,
+        "pending_monitors":candidate.pending_count(),
         "candidate_replayed":true,"original_property":target.property,"failure":compact_failure(&candidate.failure),
         "actions":candidate.actions.len(),"missing_properties":short_list(&missing_properties),
         "missing_witnesses":short_list(&missing_witnesses),"artifact":out,
@@ -857,8 +881,8 @@ pub fn report(path: &Path, events: bool, from: usize, limit: usize) -> Result<Va
         Some("verify-local-trace") => {
             let trace = Trace::load(path)?;
             let page = if events {
-                trace.responses.iter().enumerate().skip(from).take(limit).map(|(i,v)|{
-                    let r:Response=serde_json::from_value(v.clone()).expect("validated response");
+                (0..trace.responses.len()).skip(from).take(limit).map(|i|{
+                    let r=trace.response(i).expect("validated response");
                     json!({"event":i,"action":if i==0{Value::Null}else{json!({"id":trace.actions[i-1].id,"kind":trace.actions[i-1].kind})},
                         "state":r.state,"checks":r.checks.iter().take(8).map(|c|json!({"id":c.id,"ok":c.ok,"signature":c.signature})).collect::<Vec<_>>(),
                         "checks_omitted":r.checks.len().saturating_sub(8),
@@ -873,6 +897,8 @@ pub fn report(path: &Path, events: bool, from: usize, limit: usize) -> Result<Va
             Ok(
                 json!({"operation":"artifact_inspection","actions":trace.actions.len(),"failure":compact_failure(&trace.failure),
                 "reproducible":trace.reproducible,"stop":trace.stop,"reduction":trace.reduction,
+                "pending_monitors":trace.pending_count(),
+                "monitor_failure":trace.monitoring.as_ref().and_then(|r|r.checks.last()).and_then(|checks|checks.iter().find(|c| !c.ok)),
                 "events":{"from":from,"limit":limit,"total":trace.responses.len(),"items":page},
                 "hint":"use report --events --from N --limit 8 for bounded event summaries; raw observations remain in artifact"}),
             )

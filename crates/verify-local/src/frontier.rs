@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
 };
-use verify_protocol::{canonical_json, validate_id, Action, Response};
+use verify_protocol::{canonical_json, validate_id, Action};
 
 pub type Visits = BTreeMap<(String, String), u32>;
 const MAX_ENTRIES: usize = 128;
@@ -34,11 +34,10 @@ fn hash_response(hash: &mut Sha256, response: &Value) -> Result<()> {
 
 impl Branch {
     pub fn at(trace: &model::Trace, event: usize, id: &str) -> Result<Self> {
-        let raw = trace
-            .responses
-            .get(event)
-            .ok_or_else(|| Error::harness("event outside trace"))?;
-        let response: Response = serde_json::from_value(raw.clone())?;
+        if event >= trace.responses.len() {
+            return Err(Error::harness("event outside trace"));
+        }
+        let response = trace.response(event)?;
         if model::failure(&response, event).is_some() {
             return Err(Error::harness("cannot branch after a property violation"));
         }
@@ -183,7 +182,7 @@ impl Frontier {
                 break;
             }
             hash_response(&mut hash, raw)?;
-            let response: Response = serde_json::from_value(raw.clone())?;
+            let response = trace.response(index)?;
             if model::failure(&response, index).is_some() {
                 break;
             }

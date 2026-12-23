@@ -2,6 +2,7 @@
 mod engine;
 mod frontier;
 mod model;
+mod monitors;
 mod transport;
 
 use clap::{Args, Parser, Subcommand};

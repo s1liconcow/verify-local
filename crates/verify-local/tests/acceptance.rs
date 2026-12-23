@@ -49,6 +49,18 @@ for line in sys.stdin:
               'state':hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest(),
               'enabled':enabled,'checks':checks,'witnesses':sorted(witnesses),
               'terminal':terminal,'observation':state}
+    if mode.startswith('monitor_'):
+        i = q['request_id']
+        events = {
+            'monitor_bug': ['start', 'send', 'wait', 'wait'],
+            'monitor_fixed': ['start', 'send', 'ack', 'wait'],
+            'monitor_skipped': ['start', 'wait', 'wait', 'wait'],
+            'monitor_pending': ['send', 'ack', 'send', 'ack'],
+            'monitor_other': ['start', 'send', 'ack', 'wait'],
+        }[mode]
+        observation = {'event':events[i], 'op':2 if mode=='monitor_other' else 1}
+        response.update(state=str(i), observation=observation, checks=[], terminal=i==3,
+                        enabled=[] if i==3 else [{'id':'advance','kind':'schedule'}])
     if mode=='entropy':response['observation']['noise']=os.urandom(16).hex()
     if mode in ('nested','too_deep'):
         nested='leaf'
@@ -526,4 +538,86 @@ fn repeated_signatures_share_one_replayable_finding() {
         json!([campaign["findings"][1]])
     );
     assert!(!out.join("failure-0003.json").exists());
+}
+
+fn monitored(f: &Fixture, mode: &str, deadline: usize) {
+    f.configure(mode, false);
+    let mut config: Value = serde_json::from_slice(&fs::read(&f.manifest).unwrap()).unwrap();
+    config["monitors"] = json!({"event":"/event","rules":{
+        "reply":{"kind":"response","when":"send","then":"ack","by":["/op"],"within_steps":deadline}
+    }});
+    config["required_properties"] = json!(["reply"]);
+    fs::write(&f.manifest, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+#[test]
+fn controller_failures_replay_and_preserve_trigger_identity_in_regression() {
+    let f = Fixture::new("monitor_bug", false);
+    monitored(&f, "monitor_bug", 2);
+    let (code, result) = f.run("run", "1", "3");
+    assert_eq!(code, 1, "{result}");
+    assert_eq!(result["failure"]["signature"], "response_deadline");
+    assert_eq!(result["failure"]["step"], 3);
+    let trace_path = f.trace();
+    let args = [strpath(&f.manifest), strpath(&trace_path)];
+    let (code, replay) = cli(&["replay", args[0], args[1]]);
+    assert_eq!(code, 1, "{replay}");
+    assert_eq!(replay["replay_match"], true);
+    let (_, report) = cli(&["report", args[1], "--events"]);
+    assert_eq!(report["monitor_failure"]["details"]["trigger"], 1);
+    assert_eq!(report["events"]["items"][3]["checks"][0]["ok"], false);
+    let mut trace: Value = serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
+    assert_eq!(trace["responses"][3]["checks"], json!([]));
+    trace["monitoring"]["checks"][3][0]["ok"] = json!(true);
+    let edited = f.root.join("edited.json");
+    fs::write(&edited, serde_json::to_vec(&trace).unwrap()).unwrap();
+    assert_eq!(cli(&["report", strpath(&edited)]).0, 3);
+
+    for (mode, expected) in [
+        ("monitor_fixed", 0),
+        ("monitor_skipped", 2),
+        ("monitor_other", 2),
+    ] {
+        monitored(&f, mode, 2);
+        let (code, result) = cli(&["regression", args[0], args[1]]);
+        assert_eq!(code, expected, "{result}");
+        let missing = usize::from(expected != 0);
+        assert_eq!(result["missing_evaluations"]["count"], missing);
+    }
+    monitored(&f, "monitor_fixed", 3);
+    let (code, result) = cli(&["regression", args[0], args[1]]);
+    assert_eq!(code, 2, "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("contract"));
+}
+
+#[test]
+fn pending_monitor_blocks_success_even_after_an_earlier_evaluation() {
+    let f = Fixture::new("monitor_pending", false);
+    monitored(&f, "monitor_pending", 2);
+    let (code, run) = f.run("run", "1", "2");
+    assert_eq!(code, 2, "{run}");
+    assert_eq!(run["missing_properties"]["count"], 0);
+    assert_eq!(run["replays"], 1);
+    let pending = run["artifacts"]["pending"].as_str().unwrap();
+    let (code, replay) = cli(&["replay", strpath(&f.manifest), pending]);
+    assert_eq!(code, 2, "{replay}");
+    assert_eq!(replay["pending_monitors"], 1);
+    let (code, fork) = cli(&[
+        "fork",
+        strpath(&f.manifest),
+        pending,
+        "--at",
+        "2",
+        "--action",
+        "advance",
+        "--out",
+        strpath(&f.root.join("finished.json")),
+    ]);
+    assert_eq!(code, 0, "{fork}");
+    assert_eq!(fork["pending_monitors"], 0);
+    assert_eq!(fork["stop"], "terminal");
+
+    monitored(&f, "monitor_pending", 0);
+    let (code, result) = cli(&["doctor", strpath(&f.manifest)]);
+    assert_eq!(code, 3, "{result}");
 }

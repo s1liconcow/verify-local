@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{monitors, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,8 @@ pub struct Config {
     pub required_witnesses: Vec<String>,
     #[serde(default)]
     pub require_terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<monitors::Spec>,
     pub boundary: Boundary,
 }
 #[derive(Clone, Debug)]
@@ -67,6 +69,9 @@ impl Manifest {
             return Err(Error::harness("unsupported manifest version"));
         }
         validate_id(&config.name, "manifest name")?;
+        if let Some(spec) = &config.monitors {
+            spec.validate()?;
+        }
         validate_list(&config.identity_files, "identity_files", false)?;
         validate_list(&config.contract_files, "contract_files", true)?;
         validate_list(&config.required_properties, "required_properties", false)?;
@@ -136,6 +141,9 @@ impl Manifest {
         });
         if self.config.require_terminal {
             contract["require_terminal"] = json!(true);
+        }
+        if let Some(spec) = &self.config.monitors {
+            contract["monitors"] = json!(spec);
         }
         let contract = digest(&contract)?;
         Ok(Identity {
@@ -277,6 +285,8 @@ pub struct Trace {
     pub actions: Vec<Action>,
     /// Raw JSON preserves absent fields, nulls, and adapter extension fields.
     pub responses: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitoring: Option<monitors::Report>,
     pub failure: Option<Failure>,
     pub stop: String,
     pub reproducible: Option<bool>,
@@ -295,6 +305,7 @@ impl Trace {
             seed,
             actions: Vec::new(),
             responses: Vec::new(),
+            monitoring: m.config.monitors.as_ref().map(monitors::Report::new),
             failure: None,
             stop: String::new(),
             reproducible: None,
@@ -302,6 +313,40 @@ impl Trace {
             reduction: None,
         }
     }
+    pub fn record(
+        &mut self,
+        response: &mut Response,
+        raw: Value,
+        runner: &mut monitors::Runner<'_>,
+        bytes: &mut usize,
+    ) -> Result<()> {
+        *bytes += canonical_json(&raw)?.len();
+        if let Some(report) = &mut self.monitoring {
+            let checks = runner.observe(response)?;
+            *bytes += canonical_json(&checks)?.len();
+            response.checks.extend_from_slice(&checks);
+            report.checks.push(checks);
+        }
+        if *bytes > ARTIFACT_LIMIT / 2 {
+            return Err(Error::inconclusive("trace evidence budget exhausted"));
+        }
+        self.failure = failure(response, self.responses.len());
+        self.responses.push(raw);
+        Ok(())
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.monitoring.as_ref().map_or(0, |r| r.pending.len())
+    }
+
+    pub fn response(&self, event: usize) -> Result<Response> {
+        let mut response: Response = serde_json::from_value(self.responses[event].clone())?;
+        if let Some(report) = &self.monitoring {
+            response.checks.extend_from_slice(&report.checks[event]);
+        }
+        Ok(response)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let trace: Self = serde_json::from_value(read_value(path, ARTIFACT_LIMIT)?)?;
         if trace.format != "verify-local-trace"
@@ -313,9 +358,23 @@ impl Trace {
                 "invalid trace format or action/response count",
             ));
         }
+        if let Some(report) = &trace.monitoring {
+            report.spec.validate()?;
+            if report.checks.len() != trace.responses.len() {
+                return Err(Error::harness("invalid monitor evidence length"));
+            }
+        }
+        let mut runner = monitors::Runner::new(trace.monitoring.as_ref().map(|r| &r.spec));
         for (i, raw) in trace.responses.iter().enumerate() {
-            let response: Response = serde_json::from_value(raw.clone())?;
+            let mut response: Response = serde_json::from_value(raw.clone())?;
             verify_protocol::validate_response(&response, i as u64)?;
+            if let Some(report) = &trace.monitoring {
+                let checks = runner.observe(&response)?;
+                if report.checks[i] != checks {
+                    return Err(Error::harness("monitor evidence disagrees with observations"));
+                }
+                response.checks.extend(checks);
+            }
             if i < trace.actions.len() {
                 if failure(&response, i).is_some()
                     || response.terminal
@@ -330,6 +389,13 @@ impl Trace {
                     "trace failure summary disagrees with observations",
                 ));
             }
+        }
+        if trace
+            .monitoring
+            .as_ref()
+            .is_some_and(|report| report.pending != runner.pending())
+        {
+            return Err(Error::harness("invalid pending monitor evidence"));
         }
         Ok(trace)
     }
@@ -346,6 +412,9 @@ impl Trace {
                     "canonical response diverged at event {i}"
                 )));
             }
+        }
+        if self.monitoring != other.monitoring {
+            return Err(Error::divergence("monitor evidence diverged"));
         }
         if self.failure != other.failure {
             return Err(Error::divergence("failure signature diverged"));
@@ -368,8 +437,8 @@ pub struct Evidence {
 impl Evidence {
     pub fn add(&mut self, trace: &Trace) -> Result<()> {
         self.actions += trace.actions.len() as u64;
-        for raw in &trace.responses {
-            let r: Response = serde_json::from_value(raw.clone())?;
+        for event in 0..trace.responses.len() {
+            let r = trace.response(event)?;
             if self.states.len() < EVIDENCE_CARDINALITY_LIMIT {
                 self.states.insert(r.state);
             }
